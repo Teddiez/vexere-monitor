@@ -295,9 +295,21 @@ def send_telegram(message: str) -> bool:
         return False
 
 
-def format_alert(route_label: str, date_str: str, trips: List[Dict], url: str) -> str:
+def format_alert(
+    route_label: str,
+    date_str: str,
+    trips: List[Dict],
+    url: str,
+    from_time: str = DEFAULT_FROM_TIME,
+    to_time: str = DEFAULT_TO_TIME,
+) -> str:
+    from_mins = parse_hour_minute(from_time)
+    if from_mins is not None and from_mins >= 17 * 60:
+        header = f"🚨 CÓ VÉ BUỔI TỐI XE ĐỨC ĐẠT NGÀY {date_str}!"
+    else:
+        header = f"🧪 [TEST {from_time}-{to_time}] CÓ VÉ XE ĐỨC ĐẠT NGÀY {date_str}!"
     lines = [
-        f"🚨 CÓ VÉ BUỔI TỐI XE ĐỨC ĐẠT NGÀY {date_str}!",
+        header,
         f"Tuyến: {route_label} (đã tìm thấy {len(trips)} chuyến còn chỗ)",
         "",
     ]
@@ -327,22 +339,24 @@ def run_once(args, url: str, seen_ids: set) -> int:
         print(f"[{res['checked_at']}] [{route_label} | {args.date}] LỖI: {res['error']}")
         return 1
 
-    evening = res["evening_available"]
-    if not evening:
+    matched = res["evening_available"]
+    if not matched:
         print(
             f"[{res['checked_at']}] [{route_label} | {args.date}] Kết quả: {res['result_text']} | "
-            f"Chưa có vé buổi tối ({args.from_time}-{args.to_time}) còn chỗ."
+            f"Chưa có vé ({args.from_time}-{args.to_time}) còn chỗ."
         )
         return 0
 
-    new_trips = [t for t in evening if t["id"] not in seen_ids]
+    new_trips = matched if args.no_state else [t for t in matched if t["id"] not in seen_ids]
     if not new_trips:
         print(
-            f"[{res['checked_at']}] [{route_label} | {args.date}] Vẫn còn {len(evening)} chuyến tối đã báo trước đó."
+            f"[{res['checked_at']}] [{route_label} | {args.date}] Vẫn còn {len(matched)} chuyến đã báo trước đó."
         )
         return 2
 
-    alert_msg = format_alert(route_label, args.date, new_trips, url)
+    alert_msg = format_alert(
+        route_label, args.date, new_trips, url, args.from_time, args.to_time
+    )
     print("\n" + "=" * 60)
     print(alert_msg)
     print("\a", end="", flush=True)  # Âm báo terminal
@@ -350,10 +364,16 @@ def run_once(args, url: str, seen_ids: set) -> int:
 
     if send_telegram(alert_msg):
         print(f"[{res['checked_at']}] [{route_label} | {args.date}] Đã gửi thông báo Telegram.")
+    else:
+        print(
+            f"[{res['checked_at']}] [{route_label} | {args.date}] Chưa gửi được Telegram (thiếu hoặc sai token/chat_id).",
+            file=sys.stderr,
+        )
 
-    for t in new_trips:
-        seen_ids.add(t["id"])
-    save_seen_ids(seen_ids)
+    if not args.no_state:
+        for t in new_trips:
+            seen_ids.add(t["id"])
+        save_seen_ids(seen_ids)
     return 2
 
 
@@ -380,6 +400,11 @@ def main() -> int:
         help="Khoảng cách giữa các lần kiểm tra (giây, mặc định 300 = 5 phút)",
     )
     parser.add_argument("--once", action="store_true", help="Chỉ kiểm tra 1 lần rồi thoát")
+    parser.add_argument(
+        "--no-state",
+        action="store_true",
+        help="Không đọc/ghi vexere_seen.json (dùng khi chạy test)",
+    )
     parser.add_argument(
         "--show-browser",
         action="store_true",
@@ -427,7 +452,7 @@ def main() -> int:
 
     url = build_url(args.route, args.date, args.company_id, args.from_time, args.to_time)
     print(f"Đang theo dõi [{ROUTES[args.route]['label']} | {args.date}]: {url}")
-    seen_ids = load_seen_ids()
+    seen_ids = set() if args.no_state else load_seen_ids()
 
     if args.once:
         return run_once(args, url, seen_ids)  # 0: chưa có, 2: có vé, 1: lỗi

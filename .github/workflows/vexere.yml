@@ -10,6 +10,10 @@ on:
         description: "Gửi tin nhắn thử tới Telegram để kiểm tra kết nối"
         type: boolean
         default: false
+      test_morning:
+        description: "Kiểm tra thử vé sáng 02-02-2027 (05:00-12:00) để test cảnh báo thật"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -91,6 +95,20 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           python3 vexere_monitor.py --test-telegram --from-time "$FROM_TIME" --to-time "$TO_TIME"
+
+      - name: Test morning ticket alert (when requested)
+        if: steps.cutoff.outputs.expired != 'true' && inputs.test_morning == true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set +e
+          python3 vexere_monitor.py --once --no-state --route dn-gl --date "$OUTBOUND_DATE" --from-time "05:00" --to-time "12:00"
+          rc=$?
+          set -e
+          if [[ "$rc" -ne 0 && "$rc" -ne 2 ]]; then
+            exit "$rc"
+          fi
 
       - name: Check Vexere (outbound & return) & alert Telegram
         if: steps.cutoff.outputs.expired != 'true'
