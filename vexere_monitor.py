@@ -33,6 +33,17 @@ from typing import Dict, List, Optional
 
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
+ROUTES = {
+    "dn-gl": {
+        "slug": "ve-xe-khach-tu-da-nang-di-gia-lai-115t1211.html",
+        "label": "Đà Nẵng → Gia Lai",
+    },
+    "gl-dn": {
+        "slug": "ve-xe-khach-tu-gia-lai-di-da-nang-121t1151.html",
+        "label": "Gia Lai → Đà Nẵng",
+    },
+}
+DEFAULT_ROUTE = "dn-gl"
 DEFAULT_DATE = "02-02-2027"
 DEFAULT_COMPANY_ID = "12900"  # Nhà xe Đức Đạt trên Vexere
 DEFAULT_FROM_TIME = "17:00"
@@ -41,14 +52,17 @@ STATE_FILE = Path(__file__).with_name("vexere_seen.json")
 SCREENSHOT_FILE = Path(__file__).with_name("vexere_evening_found.png")
 
 
-def build_url(date_str: str, company_id: str, from_time: str, to_time: str) -> str:
+def build_url(
+    route_key: str, date_str: str, company_id: str, from_time: str, to_time: str
+) -> str:
+    route_info = ROUTES[route_key]
     params = {
         "date": date_str,
         "companies": company_id,
         "times": f"{from_time}-{to_time}",
     }
     return (
-        "https://vexere.com/vi-VN/ve-xe-khach-tu-da-nang-di-gia-lai-115t1211.html?"
+        f"https://vexere.com/vi-VN/{route_info['slug']}?"
         + urllib.parse.urlencode(params)
     )
 
@@ -90,6 +104,8 @@ def check_vexere(
     url: str,
     from_time: str,
     to_time: str,
+    route_key: str = DEFAULT_ROUTE,
+    date_str: str = DEFAULT_DATE,
     headless: bool = True,
     timeout_ms: int = 30000,
 ) -> Dict:
@@ -148,7 +164,7 @@ def check_vexere(
                 available = has_available_seats(seat_available)
 
                 trip = {
-                    "id": f"{dep_hour}|{arr_hour}|{dep_place}|{arr_place}|{seat_type}",
+                    "id": f"{route_key}|{date_str}|{dep_hour}|{arr_hour}|{dep_place}|{arr_place}|{seat_type}",
                     "bus_name": bus_name,
                     "seat_type": seat_type,
                     "dep_hour": dep_hour,
@@ -279,10 +295,10 @@ def send_telegram(message: str) -> bool:
         return False
 
 
-def format_alert(date_str: str, trips: List[Dict], url: str) -> str:
+def format_alert(route_label: str, date_str: str, trips: List[Dict], url: str) -> str:
     lines = [
         f"🚨 CÓ VÉ BUỔI TỐI XE ĐỨC ĐẠT NGÀY {date_str}!",
-        f"Tuyến: Đà Nẵng → Gia Lai (đã tìm thấy {len(trips)} chuyến còn chỗ)",
+        f"Tuyến: {route_label} (đã tìm thấy {len(trips)} chuyến còn chỗ)",
         "",
     ]
     for idx, t in enumerate(trips, 1):
@@ -297,50 +313,59 @@ def format_alert(date_str: str, trips: List[Dict], url: str) -> str:
     return "\n".join(lines)
 
 
-def run_once(args, url: str, seen_ids: set) -> bool:
+def run_once(args, url: str, seen_ids: set) -> int:
+    route_label = ROUTES[args.route]["label"]
     res = check_vexere(
         url=url,
         from_time=args.from_time,
         to_time=args.to_time,
+        route_key=args.route,
+        date_str=args.date,
         headless=not args.show_browser,
     )
     if not res["ok"]:
-        print(f"[{res['checked_at']}] LỖI: {res['error']}")
-        return False
+        print(f"[{res['checked_at']}] [{route_label} | {args.date}] LỖI: {res['error']}")
+        return 1
 
     evening = res["evening_available"]
     if not evening:
         print(
-            f"[{res['checked_at']}] Kết quả: {res['result_text']} | "
+            f"[{res['checked_at']}] [{route_label} | {args.date}] Kết quả: {res['result_text']} | "
             f"Chưa có vé buổi tối ({args.from_time}-{args.to_time}) còn chỗ."
         )
-        return False
+        return 0
 
     new_trips = [t for t in evening if t["id"] not in seen_ids]
     if not new_trips:
         print(
-            f"[{res['checked_at']}] Vẫn còn {len(evening)} chuyến tối đã báo trước đó."
+            f"[{res['checked_at']}] [{route_label} | {args.date}] Vẫn còn {len(evening)} chuyến tối đã báo trước đó."
         )
-        return True
+        return 2
 
-    alert_msg = format_alert(args.date, new_trips, url)
+    alert_msg = format_alert(route_label, args.date, new_trips, url)
     print("\n" + "=" * 60)
     print(alert_msg)
     print("\a", end="", flush=True)  # Âm báo terminal
     print("=" * 60 + "\n")
 
     if send_telegram(alert_msg):
-        print(f"[{res['checked_at']}] Đã gửi thông báo Telegram.")
+        print(f"[{res['checked_at']}] [{route_label} | {args.date}] Đã gửi thông báo Telegram.")
 
     for t in new_trips:
         seen_ids.add(t["id"])
     save_seen_ids(seen_ids)
-    return True
+    return 2
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Tự động kiểm tra vé tối xe Đức Đạt Đà Nẵng -> Gia Lai trên Vexere"
+        description="Tự động kiểm tra vé tối xe Đức Đạt (Đà Nẵng <-> Gia Lai) trên Vexere"
+    )
+    parser.add_argument(
+        "--route",
+        choices=sorted(ROUTES.keys()),
+        default=DEFAULT_ROUTE,
+        help="Tuyến đường: dn-gl (Đà Nẵng -> Gia Lai) hoặc gl-dn (Gia Lai -> Đà Nẵng)",
     )
     parser.add_argument("--date", default=DEFAULT_DATE, help="Ngày đi DD-MM-YYYY")
     parser.add_argument(
@@ -386,8 +411,9 @@ def main() -> int:
     if args.test_telegram:
         msg = (
             f"✅ Kết nối Telegram thành công!\n"
-            f"Hệ thống sẽ báo ngay khi có vé buổi tối ({args.from_time}-{args.to_time}) "
-            f"xe Đức Đạt tuyến Đà Nẵng → Gia Lai ngày {args.date}."
+            f"Hệ thống đang theo dõi vé buổi tối ({args.from_time}-{args.to_time}) xe Đức Đạt:\n"
+            f"• Chiều đi: Đà Nẵng → Gia Lai ngày 02-02-2027\n"
+            f"• Chiều về: Gia Lai → Đà Nẵng ngày 10-02-2027"
         )
         ok = send_telegram(msg)
         if ok:
@@ -399,13 +425,12 @@ def main() -> int:
         )
         return 1
 
-    url = build_url(args.date, args.company_id, args.from_time, args.to_time)
-    print(f"Đang theo dõi: {url}")
+    url = build_url(args.route, args.date, args.company_id, args.from_time, args.to_time)
+    print(f"Đang theo dõi [{ROUTES[args.route]['label']} | {args.date}]: {url}")
     seen_ids = load_seen_ids()
 
     if args.once:
-        found = run_once(args, url, seen_ids)
-        return 0 if not found else 2  # Exit code 2 khi phát hiện có vé
+        return run_once(args, url, seen_ids)  # 0: chưa có, 2: có vé, 1: lỗi
 
     interval = max(60, args.interval)
     print(f"Chu kỳ kiểm tra: mỗi {interval} giây. Nhấn Ctrl+C để dừng.")
