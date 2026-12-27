@@ -5,6 +5,11 @@ on:
     # Tự động chạy mỗi 15 phút (UTC)
     - cron: "*/15 * * * *"
   workflow_dispatch:
+    inputs:
+      test_telegram:
+        description: "Gửi tin nhắn thử tới Telegram để kiểm tra kết nối"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -65,6 +70,14 @@ jobs:
       - name: Install Chromium system deps on cache hit
         if: steps.cutoff.outputs.expired != 'true' && steps.pw-cache.outputs.cache-hit == 'true'
         run: playwright install-deps chromium
+
+      - name: Send Telegram test message (when requested)
+        if: steps.cutoff.outputs.expired != 'true' && inputs.test_telegram == true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 vexere_monitor.py --test-telegram --date "$TRAVEL_DATE" --from-time "$FROM_TIME" --to-time "$TO_TIME"
 
       - name: Check Vexere & alert Telegram
         if: steps.cutoff.outputs.expired != 'true'
