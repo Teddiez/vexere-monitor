@@ -1,0 +1,97 @@
+name: Monitor Vexere Evening Tickets
+
+on:
+  schedule:
+    # Tự động chạy mỗi 15 phút (UTC)
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vexere-monitor
+  cancel-in-progress: false
+
+env:
+  TRAVEL_DATE: "02-02-2027"
+  FROM_TIME: "17:00"
+  TO_TIME: "24:00"
+  PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
+
+jobs:
+  check-tickets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check travel date cutoff (UTC+7)
+        id: cutoff
+        run: |
+          TODAY_VN=$(TZ=Asia/Ho_Chi_Minh date +%Y-%m-%d)
+          echo "Today (VN): $TODAY_VN"
+          if [[ "$TODAY_VN" > "2027-02-02" ]]; then
+            echo "expired=true" >> "$GITHUB_OUTPUT"
+            echo "Đã qua ngày đi 02-02-2027, bỏ qua kiểm tra."
+          else
+            echo "expired=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.cutoff.outputs.expired != 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        if: steps.cutoff.outputs.expired != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright Python package
+        if: steps.cutoff.outputs.expired != 'true'
+        run: pip install --quiet playwright
+
+      - name: Cache Playwright Chromium
+        if: steps.cutoff.outputs.expired != 'true'
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ms-playwright
+          key: pw-chromium-${{ runner.os }}
+
+      - name: Install Chromium browser
+        if: steps.cutoff.outputs.expired != 'true' && steps.pw-cache.outputs.cache-hit != 'true'
+        run: playwright install --with-deps chromium
+
+      - name: Install Chromium system deps on cache hit
+        if: steps.cutoff.outputs.expired != 'true' && steps.pw-cache.outputs.cache-hit == 'true'
+        run: playwright install-deps chromium
+
+      - name: Check Vexere & alert Telegram
+        if: steps.cutoff.outputs.expired != 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then
+            echo "::warning::Chưa cấu hình secrets TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID"
+          fi
+          set +e
+          python3 vexere_monitor.py --once --date "$TRAVEL_DATE" --from-time "$FROM_TIME" --to-time "$TO_TIME"
+          rc=$?
+          set -e
+          # Exit code 2 nghĩa là tìm thấy vé và đã xử lý cảnh báo
+          if [[ "$rc" -ne 0 && "$rc" -ne 2 ]]; then
+            exit "$rc"
+          fi
+
+      - name: Save seen trips state (prevent duplicate alerts)
+        if: steps.cutoff.outputs.expired != 'true'
+        run: |
+          if [[ -f vexere_seen.json ]] && ! git diff --quiet vexere_seen.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add vexere_seen.json
+            git commit -m "chore: update seen evening trips [skip ci]"
+            git push
+          fi

@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""
+Tự động theo dõi vé buổi tối (17:00 - 24:00) của nhà xe Đức Đạt trên Vexere
+Tuyến: Đà Nẵng -> Gia Lai (tất cả điểm trả tại Gia Lai)
+
+Cài đặt:
+    pip install playwright
+    playwright install chromium
+
+Chạy kiểm tra 1 lần:
+    python3 vexere_monitor.py --once
+
+Chạy lặp lại mỗi 5 phút (300 giây):
+    python3 vexere_monitor.py --interval 300
+
+Tùy chọn gửi thông báo qua Telegram (không cần cài thêm thư viện):
+    export TELEGRAM_BOT_TOKEN="123456:ABC..."
+    export TELEGRAM_CHAT_ID="987654321"
+    python3 vexere_monitor.py --interval 300
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+
+DEFAULT_DATE = "02-02-2027"
+DEFAULT_COMPANY_ID = "12900"  # Nhà xe Đức Đạt trên Vexere
+DEFAULT_FROM_TIME = "17:00"
+DEFAULT_TO_TIME = "24:00"
+STATE_FILE = Path(__file__).with_name("vexere_seen.json")
+SCREENSHOT_FILE = Path(__file__).with_name("vexere_evening_found.png")
+
+
+def build_url(date_str: str, company_id: str, from_time: str, to_time: str) -> str:
+    params = {
+        "date": date_str,
+        "companies": company_id,
+        "times": f"{from_time}-{to_time}",
+    }
+    return (
+        "https://vexere.com/vi-VN/ve-xe-khach-tu-da-nang-di-gia-lai-115t1211.html?"
+        + urllib.parse.urlencode(params)
+    )
+
+
+def parse_hour_minute(time_text: str) -> Optional[int]:
+    match = re.search(r"(\d{1,2}):(\d{2})", time_text or "")
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    return hour * 60 + minute
+
+
+def clean_text(text: Optional[str]) -> str:
+    if not text:
+        return ""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def text_of(locator, selector: str) -> str:
+    el = locator.locator(selector).first
+    if el.count() == 0:
+        return ""
+    return clean_text(el.inner_text())
+
+
+def has_available_seats(seat_text: str) -> bool:
+    if not seat_text:
+        return False
+    lower = seat_text.lower()
+    if "hết vé" in lower or "hết chỗ" in lower:
+        return False
+    match = re.search(r"(\d+)", seat_text)
+    if match:
+        return int(match.group(1)) > 0
+    return "còn" in lower
+
+
+def check_vexere(
+    url: str,
+    from_time: str,
+    to_time: str,
+    headless: bool = True,
+    timeout_ms: int = 30000,
+) -> Dict:
+    from_minutes = parse_hour_minute(from_time)
+    to_minutes = parse_hour_minute(to_time)
+    if from_minutes is None:
+        from_minutes = 17 * 60
+    if to_minutes is None:
+        to_minutes = 24 * 60
+
+    trips: List[Dict] = []
+    evening_available: List[Dict] = []
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=headless)
+        context = browser.new_context(locale="vi-VN")
+        page = context.new_page()
+        page.set_default_timeout(timeout_ms)
+
+        try:
+            page.goto(url, wait_until="domcontentloaded")
+            # Chờ phần số lượng kết quả xuất hiện
+            page.wait_for_selector("span.text-result-number", timeout=timeout_ms)
+            # Chờ ngắn để danh sách thẻ chuyến (nếu có) render ổn định
+            page.wait_for_timeout(1500)
+
+            result_text = clean_text(
+                page.locator("span.text-result-number").first.inner_text()
+            )
+            match_count = re.search(r"(\d+)", result_text)
+            total_reported = int(match_count.group(1)) if match_count else 0
+
+            cards = page.locator("div.ticket")
+            card_count = cards.count()
+
+            for i in range(card_count):
+                card = cards.nth(i)
+                bus_name = text_of(card, ".bus-name")
+                seat_type = text_of(card, ".seat-type")
+                dep_hour = text_of(card, ".from-to-content .content.from .hour")
+                dep_place = text_of(card, ".from-to-content .content.from .place").lstrip("•").strip()
+                arr_hour = text_of(card, ".from-to-content .content.to .hour")
+                arr_date = text_of(card, ".from-to-content .content.to .text-date-arrival-time")
+                arr_place = text_of(card, ".from-to-content .content.to .place").lstrip("•").strip()
+                fare = text_of(card, ".fare")
+                seat_available = text_of(card, ".seat-available")
+
+                # Kiểm tra chéo tên nhà xe và khung giờ xuất phát
+                if bus_name and "đức đạt" not in bus_name.lower():
+                    continue
+
+                dep_mins = parse_hour_minute(dep_hour)
+                in_window = (
+                    dep_mins is not None and from_minutes <= dep_mins <= to_minutes
+                )
+                available = has_available_seats(seat_available)
+
+                trip = {
+                    "id": f"{dep_hour}|{arr_hour}|{dep_place}|{arr_place}|{seat_type}",
+                    "bus_name": bus_name,
+                    "seat_type": seat_type,
+                    "dep_hour": dep_hour,
+                    "dep_place": dep_place,
+                    "arr_hour": arr_hour,
+                    "arr_date": arr_date,
+                    "arr_place": arr_place,
+                    "fare": fare,
+                    "seat_available": seat_available,
+                    "available": available,
+                    "in_window": in_window,
+                }
+                trips.append(trip)
+                if in_window and available:
+                    evening_available.append(trip)
+
+            if evening_available:
+                try:
+                    page.screenshot(path=str(SCREENSHOT_FILE), full_page=False)
+                except Exception:
+                    pass
+
+            return {
+                "ok": True,
+                "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "url": url,
+                "result_text": result_text,
+                "total_reported": total_reported,
+                "trips": trips,
+                "evening_available": evening_available,
+            }
+        except PlaywrightTimeoutError as exc:
+            return {
+                "ok": False,
+                "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "url": url,
+                "error": f"Timeout khi tải trang Vexere: {exc}",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "url": url,
+                "error": str(exc),
+            }
+        finally:
+            context.close()
+            browser.close()
+
+
+def load_seen_ids() -> set:
+    if not STATE_FILE.exists():
+        return set()
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return set(data) if isinstance(data, list) else set()
+    except Exception:
+        return set()
+
+
+def save_seen_ids(seen_ids: set) -> None:
+    try:
+        STATE_FILE.write_text(
+            json.dumps(sorted(seen_ids), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def get_telegram_token() -> str:
+    return os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+
+
+def get_telegram_chat_id() -> str:
+    return os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
+
+def get_latest_chat_id() -> Optional[Dict]:
+    token = get_telegram_token()
+    if not token:
+        print("Chưa thiết lập biến môi trường TELEGRAM_BOT_TOKEN.", file=sys.stderr)
+        return None
+    api_url = f"https://api.telegram.org/bot{token}/getUpdates"
+    try:
+        with urllib.request.urlopen(api_url, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        print(f"Không gọi được getUpdates: {exc}", file=sys.stderr)
+        return None
+
+    results = data.get("result") or []
+    for item in reversed(results):
+        msg = item.get("message") or item.get("my_chat_member") or {}
+        chat = msg.get("chat") or {}
+        if chat.get("id") is not None:
+            return {
+                "chat_id": str(chat["id"]),
+                "name": clean_text(
+                    f"{chat.get('first_name', '')} {chat.get('last_name', '')}"
+                ),
+                "username": chat.get("username") or "",
+                "type": chat.get("type") or "",
+            }
+    return None
+
+
+def send_telegram(message: str) -> bool:
+    token = get_telegram_token()
+    chat_id = get_telegram_chat_id()
+    if not token or not chat_id:
+        return False
+
+    api_url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = urllib.parse.urlencode(
+        {
+            "chat_id": chat_id,
+            "text": message,
+            "disable_web_page_preview": "true",
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(api_url, data=payload, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return 200 <= resp.status < 300
+    except Exception as exc:
+        print(f"[CẢNH BÁO] Gửi Telegram thất bại: {exc}", file=sys.stderr)
+        return False
+
+
+def format_alert(date_str: str, trips: List[Dict], url: str) -> str:
+    lines = [
+        f"🚨 CÓ VÉ BUỔI TỐI XE ĐỨC ĐẠT NGÀY {date_str}!",
+        f"Tuyến: Đà Nẵng → Gia Lai (đã tìm thấy {len(trips)} chuyến còn chỗ)",
+        "",
+    ]
+    for idx, t in enumerate(trips, 1):
+        arr_display = f"{t['arr_hour']} {t['arr_date']}".strip()
+        lines.append(
+            f"{idx}. {t['dep_hour']} → {arr_display} | "
+            f"{t['seat_type']} | {t['fare']} | {t['seat_available']}\n"
+            f"   Đón: {t['dep_place']} | Trả: {t['arr_place']}"
+        )
+    lines.append("")
+    lines.append(f"Đặt ngay trên Vexere: {url}")
+    return "\n".join(lines)
+
+
+def run_once(args, url: str, seen_ids: set) -> bool:
+    res = check_vexere(
+        url=url,
+        from_time=args.from_time,
+        to_time=args.to_time,
+        headless=not args.show_browser,
+    )
+    if not res["ok"]:
+        print(f"[{res['checked_at']}] LỖI: {res['error']}")
+        return False
+
+    evening = res["evening_available"]
+    if not evening:
+        print(
+            f"[{res['checked_at']}] Kết quả: {res['result_text']} | "
+            f"Chưa có vé buổi tối ({args.from_time}-{args.to_time}) còn chỗ."
+        )
+        return False
+
+    new_trips = [t for t in evening if t["id"] not in seen_ids]
+    if not new_trips:
+        print(
+            f"[{res['checked_at']}] Vẫn còn {len(evening)} chuyến tối đã báo trước đó."
+        )
+        return True
+
+    alert_msg = format_alert(args.date, new_trips, url)
+    print("\n" + "=" * 60)
+    print(alert_msg)
+    print("\a", end="", flush=True)  # Âm báo terminal
+    print("=" * 60 + "\n")
+
+    if send_telegram(alert_msg):
+        print(f"[{res['checked_at']}] Đã gửi thông báo Telegram.")
+
+    for t in new_trips:
+        seen_ids.add(t["id"])
+    save_seen_ids(seen_ids)
+    return True
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Tự động kiểm tra vé tối xe Đức Đạt Đà Nẵng -> Gia Lai trên Vexere"
+    )
+    parser.add_argument("--date", default=DEFAULT_DATE, help="Ngày đi DD-MM-YYYY")
+    parser.add_argument(
+        "--company-id", default=DEFAULT_COMPANY_ID, help="ID nhà xe (Đức Đạt = 12900)"
+    )
+    parser.add_argument("--from-time", default=DEFAULT_FROM_TIME, help="Giờ đi từ (HH:MM)")
+    parser.add_argument("--to-time", default=DEFAULT_TO_TIME, help="Giờ đi đến (HH:MM)")
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=300,
+        help="Khoảng cách giữa các lần kiểm tra (giây, mặc định 300 = 5 phút)",
+    )
+    parser.add_argument("--once", action="store_true", help="Chỉ kiểm tra 1 lần rồi thoát")
+    parser.add_argument(
+        "--show-browser",
+        action="store_true",
+        help="Mở cửa sổ trình duyệt để quan sát thay vì chạy ẩn",
+    )
+    parser.add_argument(
+        "--get-chat-id",
+        action="store_true",
+        help="Tự lấy TELEGRAM_CHAT_ID từ tin nhắn mới nhất gửi cho bot",
+    )
+    parser.add_argument(
+        "--test-telegram",
+        action="store_true",
+        help="Gửi tin nhắn thử về Telegram để xác nhận cấu hình",
+    )
+    args = parser.parse_args()
+
+    if args.get_chat_id:
+        info = get_latest_chat_id()
+        if not info:
+            print(
+                "Chưa thấy tin nhắn nào gửi cho bot. Hãy mở Telegram, gửi /start cho bot rồi chạy lại lệnh này.",
+                file=sys.stderr,
+            )
+            return 1
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.test_telegram:
+        msg = (
+            f"✅ Kết nối Telegram thành công!\n"
+            f"Hệ thống sẽ báo ngay khi có vé buổi tối ({args.from_time}-{args.to_time}) "
+            f"xe Đức Đạt tuyến Đà Nẵng → Gia Lai ngày {args.date}."
+        )
+        ok = send_telegram(msg)
+        if ok:
+            print("Đã gửi tin nhắn thử tới Telegram.")
+            return 0
+        print(
+            "Gửi thử thất bại. Kiểm tra lại TELEGRAM_BOT_TOKEN và TELEGRAM_CHAT_ID.",
+            file=sys.stderr,
+        )
+        return 1
+
+    url = build_url(args.date, args.company_id, args.from_time, args.to_time)
+    print(f"Đang theo dõi: {url}")
+    seen_ids = load_seen_ids()
+
+    if args.once:
+        found = run_once(args, url, seen_ids)
+        return 0 if not found else 2  # Exit code 2 khi phát hiện có vé
+
+    interval = max(60, args.interval)
+    print(f"Chu kỳ kiểm tra: mỗi {interval} giây. Nhấn Ctrl+C để dừng.")
+    try:
+        while True:
+            run_once(args, url, seen_ids)
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\nĐã dừng theo dõi.")
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
