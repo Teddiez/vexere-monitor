@@ -108,8 +108,8 @@ def check_vexere(
     date_str: str = DEFAULT_DATE,
     pickup_filter: str = "",
     headless: bool = True,
-    timeout_ms: int = 30000,
-    retries: int = 2,
+    timeout_ms: int = 60000,
+    retries: int = 3,
 ) -> Dict:
     from_minutes = parse_hour_minute(from_time)
     to_minutes = parse_hour_minute(to_time)
@@ -132,8 +132,17 @@ def check_vexere(
             page = context.new_page()
             page.set_default_timeout(timeout_ms)
 
+            # Bỏ qua tài nguyên nặng (ảnh, video, font) để trang tải nhanh và ổn định hơn
+            def _block_heavy(route):
+                if route.request.resource_type in {"image", "media", "font"}:
+                    route.abort()
+                else:
+                    route.continue_()
+
+            page.route("**/*", _block_heavy)
+
             try:
-                page.goto(url, wait_until="domcontentloaded")
+                page.goto(url, wait_until="commit", timeout=timeout_ms)
                 # Chờ phần số lượng kết quả xuất hiện
                 page.wait_for_selector("span.text-result-number", timeout=timeout_ms)
                 # Chờ ngắn để danh sách thẻ chuyến (nếu có) render ổn định
@@ -216,7 +225,7 @@ def check_vexere(
                 browser.close()
 
         if attempt < attempts:
-            time.sleep(3)
+            time.sleep(3 * attempt)
 
     return {
         "ok": False,
@@ -425,8 +434,8 @@ def main() -> int:
     parser.add_argument(
         "--retries",
         type=int,
-        default=2,
-        help="Số lần thử lại tối đa nếu tải trang lỗi tạm thời (mặc định 2)",
+        default=3,
+        help="Số lần thử lại tối đa nếu tải trang lỗi tạm thời (mặc định 3)",
     )
     parser.add_argument(
         "--interval",
