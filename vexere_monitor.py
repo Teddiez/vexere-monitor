@@ -106,8 +106,10 @@ def check_vexere(
     to_time: str,
     route_key: str = DEFAULT_ROUTE,
     date_str: str = DEFAULT_DATE,
+    pickup_filter: str = "",
     headless: bool = True,
     timeout_ms: int = 30000,
+    retries: int = 2,
 ) -> Dict:
     from_minutes = parse_hour_minute(from_time)
     to_minutes = parse_hour_minute(to_time)
@@ -116,103 +118,112 @@ def check_vexere(
     if to_minutes is None:
         to_minutes = 24 * 60
 
-    trips: List[Dict] = []
-    evening_available: List[Dict] = []
+    pickup_norm = clean_text(pickup_filter).lower()
+    attempts = max(1, retries)
+    last_error = ""
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=headless)
-        context = browser.new_context(locale="vi-VN")
-        page = context.new_page()
-        page.set_default_timeout(timeout_ms)
+    for attempt in range(1, attempts + 1):
+        trips: List[Dict] = []
+        evening_available: List[Dict] = []
 
-        try:
-            page.goto(url, wait_until="domcontentloaded")
-            # Chờ phần số lượng kết quả xuất hiện
-            page.wait_for_selector("span.text-result-number", timeout=timeout_ms)
-            # Chờ ngắn để danh sách thẻ chuyến (nếu có) render ổn định
-            page.wait_for_timeout(1500)
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=headless)
+            context = browser.new_context(locale="vi-VN")
+            page = context.new_page()
+            page.set_default_timeout(timeout_ms)
 
-            result_text = clean_text(
-                page.locator("span.text-result-number").first.inner_text()
-            )
-            match_count = re.search(r"(\d+)", result_text)
-            total_reported = int(match_count.group(1)) if match_count else 0
+            try:
+                page.goto(url, wait_until="domcontentloaded")
+                # Chờ phần số lượng kết quả xuất hiện
+                page.wait_for_selector("span.text-result-number", timeout=timeout_ms)
+                # Chờ ngắn để danh sách thẻ chuyến (nếu có) render ổn định
+                page.wait_for_timeout(1500)
 
-            cards = page.locator("div.ticket")
-            card_count = cards.count()
-
-            for i in range(card_count):
-                card = cards.nth(i)
-                bus_name = text_of(card, ".bus-name")
-                seat_type = text_of(card, ".seat-type")
-                dep_hour = text_of(card, ".from-to-content .content.from .hour")
-                dep_place = text_of(card, ".from-to-content .content.from .place").lstrip("•").strip()
-                arr_hour = text_of(card, ".from-to-content .content.to .hour")
-                arr_date = text_of(card, ".from-to-content .content.to .text-date-arrival-time")
-                arr_place = text_of(card, ".from-to-content .content.to .place").lstrip("•").strip()
-                fare = text_of(card, ".fare")
-                seat_available = text_of(card, ".seat-available")
-
-                # Kiểm tra chéo tên nhà xe và khung giờ xuất phát
-                if bus_name and "đức đạt" not in bus_name.lower():
-                    continue
-
-                dep_mins = parse_hour_minute(dep_hour)
-                in_window = (
-                    dep_mins is not None and from_minutes <= dep_mins <= to_minutes
+                result_text = clean_text(
+                    page.locator("span.text-result-number").first.inner_text()
                 )
-                available = has_available_seats(seat_available)
+                match_count = re.search(r"(\d+)", result_text)
+                total_reported = int(match_count.group(1)) if match_count else 0
 
-                trip = {
-                    "id": f"{route_key}|{date_str}|{dep_hour}|{arr_hour}|{dep_place}|{arr_place}|{seat_type}",
-                    "bus_name": bus_name,
-                    "seat_type": seat_type,
-                    "dep_hour": dep_hour,
-                    "dep_place": dep_place,
-                    "arr_hour": arr_hour,
-                    "arr_date": arr_date,
-                    "arr_place": arr_place,
-                    "fare": fare,
-                    "seat_available": seat_available,
-                    "available": available,
-                    "in_window": in_window,
+                cards = page.locator("div.ticket")
+                card_count = cards.count()
+
+                for i in range(card_count):
+                    card = cards.nth(i)
+                    bus_name = text_of(card, ".bus-name")
+                    seat_type = text_of(card, ".seat-type")
+                    dep_hour = text_of(card, ".from-to-content .content.from .hour")
+                    dep_place = text_of(card, ".from-to-content .content.from .place").lstrip("•").strip()
+                    arr_hour = text_of(card, ".from-to-content .content.to .hour")
+                    arr_date = text_of(card, ".from-to-content .content.to .text-date-arrival-time")
+                    arr_place = text_of(card, ".from-to-content .content.to .place").lstrip("•").strip()
+                    fare = text_of(card, ".fare")
+                    seat_available = text_of(card, ".seat-available")
+
+                    # Kiểm tra chéo tên nhà xe, khung giờ và điểm đón
+                    if bus_name and "đức đạt" not in bus_name.lower():
+                        continue
+
+                    dep_mins = parse_hour_minute(dep_hour)
+                    in_window = (
+                        dep_mins is not None and from_minutes <= dep_mins <= to_minutes
+                    )
+                    pickup_ok = (
+                        True if not pickup_norm else pickup_norm in clean_text(dep_place).lower()
+                    )
+                    available = has_available_seats(seat_available)
+
+                    trip = {
+                        "id": f"{route_key}|{date_str}|{dep_hour}|{arr_hour}|{dep_place}|{arr_place}|{seat_type}",
+                        "bus_name": bus_name,
+                        "seat_type": seat_type,
+                        "dep_hour": dep_hour,
+                        "dep_place": dep_place,
+                        "arr_hour": arr_hour,
+                        "arr_date": arr_date,
+                        "arr_place": arr_place,
+                        "fare": fare,
+                        "seat_available": seat_available,
+                        "available": available,
+                        "in_window": in_window,
+                        "pickup_ok": pickup_ok,
+                    }
+                    trips.append(trip)
+                    if in_window and available and pickup_ok:
+                        evening_available.append(trip)
+
+                if evening_available:
+                    try:
+                        page.screenshot(path=str(SCREENSHOT_FILE), full_page=False)
+                    except Exception:
+                        pass
+
+                return {
+                    "ok": True,
+                    "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "url": url,
+                    "result_text": result_text,
+                    "total_reported": total_reported,
+                    "trips": trips,
+                    "evening_available": evening_available,
                 }
-                trips.append(trip)
-                if in_window and available:
-                    evening_available.append(trip)
+            except PlaywrightTimeoutError as exc:
+                last_error = f"Timeout khi tải trang Vexere (lần {attempt}/{attempts}): {exc}"
+            except Exception as exc:
+                last_error = f"Lỗi lần {attempt}/{attempts}: {exc}"
+            finally:
+                context.close()
+                browser.close()
 
-            if evening_available:
-                try:
-                    page.screenshot(path=str(SCREENSHOT_FILE), full_page=False)
-                except Exception:
-                    pass
+        if attempt < attempts:
+            time.sleep(3)
 
-            return {
-                "ok": True,
-                "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "url": url,
-                "result_text": result_text,
-                "total_reported": total_reported,
-                "trips": trips,
-                "evening_available": evening_available,
-            }
-        except PlaywrightTimeoutError as exc:
-            return {
-                "ok": False,
-                "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "url": url,
-                "error": f"Timeout khi tải trang Vexere: {exc}",
-            }
-        except Exception as exc:
-            return {
-                "ok": False,
-                "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "url": url,
-                "error": str(exc),
-            }
-        finally:
-            context.close()
-            browser.close()
+    return {
+        "ok": False,
+        "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "url": url,
+        "error": last_error,
+    }
 
 
 def load_seen_ids() -> set:
@@ -302,6 +313,7 @@ def format_alert(
     url: str,
     from_time: str = DEFAULT_FROM_TIME,
     to_time: str = DEFAULT_TO_TIME,
+    pickup_filter: str = "",
 ) -> str:
     from_mins = parse_hour_minute(from_time)
     if from_mins is not None and from_mins >= 17 * 60:
@@ -311,8 +323,10 @@ def format_alert(
     lines = [
         header,
         f"Tuyến: {route_label} (đã tìm thấy {len(trips)} chuyến còn chỗ)",
-        "",
     ]
+    if pickup_filter:
+        lines.append(f"Điểm đón lọc: {pickup_filter}")
+    lines.append("")
     for idx, t in enumerate(trips, 1):
         arr_display = f"{t['arr_hour']} {t['arr_date']}".strip()
         lines.append(
@@ -327,35 +341,45 @@ def format_alert(
 
 def run_once(args, url: str, seen_ids: set) -> int:
     route_label = ROUTES[args.route]["label"]
+    pickup_filter = clean_text(args.pickup)
     res = check_vexere(
         url=url,
         from_time=args.from_time,
         to_time=args.to_time,
         route_key=args.route,
         date_str=args.date,
+        pickup_filter=pickup_filter,
         headless=not args.show_browser,
+        retries=args.retries,
     )
     if not res["ok"]:
         print(f"[{res['checked_at']}] [{route_label} | {args.date}] LỖI: {res['error']}")
         return 1
 
     matched = res["evening_available"]
+    pickup_note = f", đón: {pickup_filter}" if pickup_filter else ""
     if not matched:
         print(
             f"[{res['checked_at']}] [{route_label} | {args.date}] Kết quả: {res['result_text']} | "
-            f"Chưa có vé ({args.from_time}-{args.to_time}) còn chỗ."
+            f"Chưa có vé ({args.from_time}-{args.to_time}{pickup_note}) còn chỗ."
         )
         return 0
 
     new_trips = matched if args.no_state else [t for t in matched if t["id"] not in seen_ids]
     if not new_trips:
         print(
-            f"[{res['checked_at']}] [{route_label} | {args.date}] Vẫn còn {len(matched)} chuyến đã báo trước đó."
+            f"[{res['checked_at']}] [{route_label} | {args.date}] Vẫn còn {len(matched)} chuyến{pickup_note} đã báo trước đó."
         )
         return 2
 
     alert_msg = format_alert(
-        route_label, args.date, new_trips, url, args.from_time, args.to_time
+        route_label,
+        args.date,
+        new_trips,
+        url,
+        args.from_time,
+        args.to_time,
+        pickup_filter=pickup_filter,
     )
     print("\n" + "=" * 60)
     print(alert_msg)
@@ -393,6 +417,17 @@ def main() -> int:
     )
     parser.add_argument("--from-time", default=DEFAULT_FROM_TIME, help="Giờ đi từ (HH:MM)")
     parser.add_argument("--to-time", default=DEFAULT_TO_TIME, help="Giờ đi đến (HH:MM)")
+    parser.add_argument(
+        "--pickup",
+        default="",
+        help="Lọc điểm đón chứa chuỗi này (không phân biệt hoa/thường)",
+    )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=2,
+        help="Số lần thử lại tối đa nếu tải trang lỗi tạm thời (mặc định 2)",
+    )
     parser.add_argument(
         "--interval",
         type=int,
@@ -437,7 +472,7 @@ def main() -> int:
         msg = (
             f"✅ Kết nối Telegram thành công!\n"
             f"Hệ thống đang theo dõi vé buổi tối ({args.from_time}-{args.to_time}) xe Đức Đạt:\n"
-            f"• Chiều đi: Đà Nẵng → Gia Lai ngày 02-02-2027\n"
+            f"• Chiều đi: Đà Nẵng → Gia Lai ngày 02-02-2027 (chỉ đón tại Bến xe trung tâm Đà Nẵng)\n"
             f"• Chiều về: Gia Lai → Đà Nẵng ngày 10-02-2027"
         )
         ok = send_telegram(msg)
@@ -451,7 +486,8 @@ def main() -> int:
         return 1
 
     url = build_url(args.route, args.date, args.company_id, args.from_time, args.to_time)
-    print(f"Đang theo dõi [{ROUTES[args.route]['label']} | {args.date}]: {url}")
+    pickup_label = f" | đón: {clean_text(args.pickup)}" if clean_text(args.pickup) else ""
+    print(f"Đang theo dõi [{ROUTES[args.route]['label']} | {args.date}{pickup_label}]: {url}")
     seen_ids = set() if args.no_state else load_seen_ids()
 
     if args.once:
