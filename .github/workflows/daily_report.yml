@@ -1,0 +1,48 @@
+name: Daily Check Report (Telegram)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RETURN_CUTOFF: "2027-02-10"
+
+jobs:
+  send-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Check travel date cutoff (UTC+7)
+        id: cutoff
+        run: |
+          TODAY_VN=$(TZ=Asia/Ho_Chi_Minh date +%Y-%m-%d)
+          echo "Today (VN): $TODAY_VN"
+          if [[ "$TODAY_VN" > "$RETURN_CUTOFF" ]]; then
+            echo "expired=true" >> "$GITHUB_OUTPUT"
+            echo "Đã qua ngày về 10-02-2027, bỏ qua gửi báo cáo."
+          else
+            echo "expired=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.cutoff.outputs.expired != 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        if: steps.cutoff.outputs.expired != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate and send daily Telegram report
+        if: steps.cutoff.outputs.expired != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 daily_report.py
