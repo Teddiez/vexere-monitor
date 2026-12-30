@@ -33,6 +33,12 @@ from typing import Dict, List, Optional
 
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
+try:
+    from telegram_control import build_control_keyboard, load_config
+except ImportError:
+    build_control_keyboard = None  # type: ignore
+    load_config = None  # type: ignore
+
 ROUTES = {
     "dn-gl": {
         "slug": "ve-xe-khach-tu-da-nang-di-gia-lai-115t1211.html",

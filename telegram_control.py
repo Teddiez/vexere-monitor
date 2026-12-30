@@ -89,6 +89,7 @@ def tg_api(
     method: str,
     payload: Optional[Dict[str, Any]] = None,
     timeout: int = 15,
+    quiet_errors: bool = False,
 ) -> Optional[Dict[str, Any]]:
     if not token:
         return None
@@ -103,18 +104,20 @@ def tg_api(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        body = ""
-        try:
-            body = exc.read().decode("utf-8", errors="replace")
-        except Exception:
-            pass
-        print(
-            f"[CẢNH BÁO] Telegram API {method} HTTP {exc.code}: {body[:200]}",
-            file=sys.stderr,
-        )
+        if not quiet_errors:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            print(
+                f"[CẢNH BÁO] Telegram API {method} HTTP {exc.code}: {body[:200]}",
+                file=sys.stderr,
+            )
         return None
     except Exception as exc:
-        print(f"[CẢNH BÁO] Telegram API {method} lỗi: {exc}", file=sys.stderr)
+        if not quiet_errors:
+            print(f"[CẢNH BÁO] Telegram API {method} lỗi: {exc}", file=sys.stderr)
         return None
 
 
@@ -562,6 +565,7 @@ def main() -> int:
                             token,
                             "answerCallbackQuery",
                             {"callback_query_id": cq_id, "text": ack_text},
+                            quiet_errors=True,
                         )
 
                 if flags["config_changed"] or flags["send_menu"]:

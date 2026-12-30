@@ -67,6 +67,8 @@ jobs:
       - name: Checkout repository
         if: steps.cutoff.outputs.expired != 'true'
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       - name: Set up Python
         if: steps.cutoff.outputs.expired != 'true'
