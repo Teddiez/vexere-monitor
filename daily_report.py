@@ -19,6 +19,12 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
+try:
+    from telegram_control import build_control_keyboard, load_config
+except ImportError:
+    build_control_keyboard = None  # type: ignore
+    load_config = None  # type: ignore
+
 VN_TZ = timezone(timedelta(hours=7))
 DEFAULT_REPO = "Teddiez/vexere-monitor"
 DEFAULT_WORKFLOW_FILE = "vexere.yml"
@@ -186,6 +192,10 @@ def format_report(
             f"{t1.astimezone(VN_TZ).strftime('%H:%M')}–{t2.astimezone(VN_TZ).strftime('%H:%M')})"
         )
 
+    cfg = load_config() if load_config is not None else {}
+    out_state = "✅ Đã mua (ngừng báo)" if cfg.get("outbound_done") else "🟢 Đang theo dõi"
+    ret_state = "✅ Đã mua (ngừng báo)" if cfg.get("return_done") else "🟢 Đang theo dõi"
+
     lines = [
         f"📊 BÁO CÁO CHECK VÉ HẰNG NGÀY ({date_label} – {time_label} VN)",
         "",
@@ -199,28 +209,48 @@ def format_report(
         f"• 24h gần nhất: {last24_stats['total']}/{last24_stats['expected']} lượt "
         f"(✅ {last24_stats['success']} | ❌ {last24_stats['failure']})",
         "",
-        "🎯 Đang theo dõi:",
-        "– Chiều đi: ĐN → GL tối 02/02/2027 (Bến xe TT Đà Nẵng)",
-        "– Chiều về: GL → ĐN tối 10/02/2027",
+        "🎯 Trạng thái theo dõi:",
+        f"– Chiều đi: ĐN → GL tối 02/02/2027 (Bến xe TT ĐN) — {out_state}",
+        f"– Chiều về: GL → ĐN tối 10/02/2027 — {ret_state}",
         f"🔗 https://github.com/{repo}/actions",
     ]
     return "\n".join(lines)
 
 
-def send_telegram(token: str, chat_id: str, message: str) -> bool:
+def send_telegram(
+    token: str,
+    chat_id: str,
+    message: str,
+    reply_markup: Optional[Dict] = None,
+) -> bool:
     if not token or not chat_id:
         print("Thiếu TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID.", file=sys.stderr)
         return False
 
     api_url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = urllib.parse.urlencode(
-        {
+    if reply_markup is not None:
+        body = {
             "chat_id": chat_id,
             "text": message,
-            "disable_web_page_preview": "true",
+            "disable_web_page_preview": True,
+            "reply_markup": reply_markup,
         }
-    ).encode("utf-8")
-    req = urllib.request.Request(api_url, data=payload, method="POST")
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            api_url,
+            data=payload,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+    else:
+        payload = urllib.parse.urlencode(
+            {
+                "chat_id": chat_id,
+                "text": message,
+                "disable_web_page_preview": "true",
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(api_url, data=payload, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return 200 <= resp.status < 300
@@ -274,7 +304,12 @@ def main() -> int:
 
     tg_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     tg_chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-    if not send_telegram(tg_token, tg_chat_id, message):
+    keyboard = (
+        build_control_keyboard(load_config(), repo=args.repo)
+        if build_control_keyboard is not None and load_config is not None
+        else None
+    )
+    if not send_telegram(tg_token, tg_chat_id, message, reply_markup=keyboard):
         return 1
     print("Đã gửi báo cáo hằng ngày tới Telegram.")
     return 0

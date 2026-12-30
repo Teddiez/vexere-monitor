@@ -292,21 +292,43 @@ def get_latest_chat_id() -> Optional[Dict]:
     return None
 
 
-def send_telegram(message: str) -> bool:
+def get_control_keyboard(vexere_url: Optional[str] = None) -> Optional[Dict]:
+    if build_control_keyboard is None or load_config is None:
+        return None
+    repo = os.environ.get("GITHUB_REPOSITORY", "Teddiez/vexere-monitor")
+    return build_control_keyboard(load_config(), repo=repo, vexere_url=vexere_url)
+
+
+def send_telegram(message: str, reply_markup: Optional[Dict] = None) -> bool:
     token = get_telegram_token()
     chat_id = get_telegram_chat_id()
     if not token or not chat_id:
         return False
 
     api_url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = urllib.parse.urlencode(
-        {
+    if reply_markup is not None:
+        body = {
             "chat_id": chat_id,
             "text": message,
-            "disable_web_page_preview": "true",
+            "disable_web_page_preview": True,
+            "reply_markup": reply_markup,
         }
-    ).encode("utf-8")
-    req = urllib.request.Request(api_url, data=payload, method="POST")
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            api_url,
+            data=payload,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+    else:
+        payload = urllib.parse.urlencode(
+            {
+                "chat_id": chat_id,
+                "text": message,
+                "disable_web_page_preview": "true",
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(api_url, data=payload, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return 200 <= resp.status < 300
@@ -363,6 +385,11 @@ def run_once(args, url: str, seen_ids: set) -> int:
     )
     if not res["ok"]:
         print(f"[{res['checked_at']}] [{route_label} | {args.date}] LỖI: {res['error']}")
+        if getattr(args, "report_empty", False):
+            send_telegram(
+                f"⚠️ Quét ngay [{route_label} | {args.date}] gặp lỗi:\n{res['error'][:400]}",
+                reply_markup=get_control_keyboard(vexere_url=url),
+            )
         return 1
 
     matched = res["evening_available"]
@@ -372,6 +399,13 @@ def run_once(args, url: str, seen_ids: set) -> int:
             f"[{res['checked_at']}] [{route_label} | {args.date}] Kết quả: {res['result_text']} | "
             f"Chưa có vé ({args.from_time}-{args.to_time}{pickup_note}) còn chỗ."
         )
+        if getattr(args, "report_empty", False):
+            send_telegram(
+                f"🔍 Đã quét ngay [{route_label} | {args.date}]\n"
+                f"• Kết quả Vexere: {res['result_text']}\n"
+                f"• Trạng thái: Chưa có vé ({args.from_time}-{args.to_time}{pickup_note}) còn chỗ.",
+                reply_markup=get_control_keyboard(vexere_url=url),
+            )
         return 0
 
     new_trips = matched if args.no_state else [t for t in matched if t["id"] not in seen_ids]
@@ -379,6 +413,12 @@ def run_once(args, url: str, seen_ids: set) -> int:
         print(
             f"[{res['checked_at']}] [{route_label} | {args.date}] Vẫn còn {len(matched)} chuyến{pickup_note} đã báo trước đó."
         )
+        if getattr(args, "report_empty", False):
+            send_telegram(
+                f"🔍 Đã quét ngay [{route_label} | {args.date}]\n"
+                f"• Vẫn còn {len(matched)} chuyến{pickup_note} (đã báo trước đó).",
+                reply_markup=get_control_keyboard(vexere_url=url),
+            )
         return 2
 
     alert_msg = format_alert(
@@ -395,7 +435,7 @@ def run_once(args, url: str, seen_ids: set) -> int:
     print("\a", end="", flush=True)  # Âm báo terminal
     print("=" * 60 + "\n")
 
-    if send_telegram(alert_msg):
+    if send_telegram(alert_msg, reply_markup=get_control_keyboard(vexere_url=url)):
         print(f"[{res['checked_at']}] [{route_label} | {args.date}] Đã gửi thông báo Telegram.")
     else:
         print(
@@ -450,6 +490,11 @@ def main() -> int:
         help="Không đọc/ghi vexere_seen.json (dùng khi chạy test)",
     )
     parser.add_argument(
+        "--report-empty",
+        action="store_true",
+        help="Vẫn gửi kết quả về Telegram khi chưa có vé hoặc lỗi (dùng khi bấm Quét ngay)",
+    )
+    parser.add_argument(
         "--show-browser",
         action="store_true",
         help="Mở cửa sổ trình duyệt để quan sát thay vì chạy ẩn",
@@ -484,7 +529,7 @@ def main() -> int:
             f"• Chiều đi: Đà Nẵng → Gia Lai ngày 02-02-2027 (chỉ đón tại Bến xe trung tâm Đà Nẵng)\n"
             f"• Chiều về: Gia Lai → Đà Nẵng ngày 10-02-2027"
         )
-        ok = send_telegram(msg)
+        ok = send_telegram(msg, reply_markup=get_control_keyboard())
         if ok:
             print("Đã gửi tin nhắn thử tới Telegram.")
             return 0
